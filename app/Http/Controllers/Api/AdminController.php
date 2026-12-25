@@ -21,7 +21,8 @@ class AdminController extends ApiController
         $responded = Conversation::whereNotNull('first_response_at')->get(['created_at', 'first_response_at']);
         $avgFirstResponseMinutes = $responded->isEmpty() ? null
             : (int) round($responded->avg(fn ($c) => $c->created_at->diffInMinutes($c->first_response_at)));
-        $active = Conversation::whereIn('status', [ConversationStatus::Open->value, ConversationStatus::Pending->value])->get();
+        $active = Conversation::whereIn('status', [ConversationStatus::Open->value, ConversationStatus::Pending->value])
+            ->get(['id', 'customer_id', 'assigned_agent_id', 'status', 'priority', 'sla_due_at', 'first_response_at', 'created_at']);
 
         return $this->ok([
             'total' => Conversation::count(),
@@ -31,22 +32,24 @@ class AdminController extends ApiController
             'sla_breached' => $active->filter(fn ($c) => $c->isSlaBreached())->count(),
             'resolved_today' => Conversation::whereDate('resolved_at', today())->count(),
             'avg_first_response_minutes' => $avgFirstResponseMinutes,
-            'agents_online' => User::whereIn('role', [UserRole::Agent->value, UserRole::Admin->value])->get()
-                ->filter(fn ($u) => $u->isOnline())->count(),
+            'agents_online' => User::whereIn('role', [UserRole::Agent->value, UserRole::Admin->value])
+                ->where('last_seen_at', '>', now()->subSeconds(config('support.presence_online_seconds')))->count(),
         ]);
     }
 
     public function storeUser(Request $request): JsonResponse
     {
+        if (is_string($request->input('email'))) {
+            $request->merge(['email' => strtolower(trim($request->input('email')))]);
+        }
         $data = $request->validate([
             'name' => ['required', 'string', 'max:100'],
             'email' => ['required', 'email', 'max:150', 'unique:users,email'],
             'password' => ['required', Password::min(8)],
             'role' => ['required', Rule::enum(UserRole::class)],
         ]);
-        $data['email'] = strtolower(trim($data['email']));
         $user = User::create($data);
 
-        return $this->ok($this->userData($user), 'User created.', 201);
+        return $this->ok($this->userData($user, true), 'User created.', 201);
     }
 }

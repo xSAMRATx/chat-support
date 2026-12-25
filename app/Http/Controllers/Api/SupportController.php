@@ -15,6 +15,7 @@ use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\Rule;
@@ -22,16 +23,36 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class SupportController extends ApiController
 {
+    public function meta(): JsonResponse
+    {
+        return $this->ok([
+            'categories' => config('support.categories'),
+            'priorities' => array_column(Priority::cases(), 'value'),
+            'statuses' => array_column(ConversationStatus::cases(), 'value'),
+            'attachment_mimes' => config('support.attachment.mimes'),
+            'attachment_max_kb' => config('support.attachment.max_kb'),
+        ]);
+    }
+
     public function index(Request $request): JsonResponse
     {
+        $request->validate([
+            'status' => ['nullable', Rule::enum(ConversationStatus::class)],
+            'priority' => ['nullable', Rule::enum(Priority::class)],
+            'q' => ['nullable', 'string', 'max:100'],
+        ]);
         $user = $request->user();
         $query = Conversation::with(['customer', 'agent'])
+            ->withCount(['messages as unread_count' => fn ($q) => $q->whereNull('read_at')
+                ->when($user->isStaff(),
+                    fn ($m) => $m->whereHas('sender', fn ($s) => $s->where('role', UserRole::Customer->value)),
+                    fn ($m) => $m->where('sender_id', '!=', $user->id)->where('is_internal_note', false))])
             ->when(! $user->isStaff(), fn ($q) => $q->where('customer_id', $user->id))
             ->when($request->filled('status'), fn ($q) => $q->where('status', $request->string('status')))
             ->when($request->filled('priority'), fn ($q) => $q->where('priority', $request->string('priority')))
             ->when($request->boolean('mine') && $user->isStaff(), fn ($q) => $q->where('assigned_agent_id', $user->id))
             ->when($request->boolean('unassigned') && $user->isStaff(), fn ($q) => $q->whereNull('assigned_agent_id'))
-            ->when($request->filled('q'), fn ($q) => $q->where('subject', 'like', '%'.$request->string('q').'%'))
+            ->when($request->filled('q'), fn ($q) => $q->whereRaw("subject like ? escape '!'", ['%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $request->string('q')).'%']))
             ->orderByDesc('last_message_at')->orderByDesc('id');
         $page = $query->paginate(min(max((int) $request->input('per_page', 30), 1), 100));
 
@@ -53,7 +74,7 @@ class SupportController extends ApiController
         $conversation = Conversation::create([
             'customer_id' => $request->user()->id,
             'subject' => $data['subject'],
-            'category' => $data['category'] ?? 'general',
+            'category' => $data['category'] ?? config('support.categories.0'),
             'priority' => $priority,
             'status' => ConversationStatus::Open,
             'sla_due_at' => now()->addHours($priority->slaHours()['resolution']),
@@ -100,10 +121,10 @@ class SupportController extends ApiController
             $path = $file->store('attachments/'.$conversation->id, 'local');
             $message->attachments()->create([
                 'path' => $path, 'original_name' => $file->getClientOriginalName(),
-                'mime_type' => $file->getClientMimeType(), 'size' => $file->getSize(),
+                'mime_type' => $file->getMimeType(), 'size' => $file->getSize(),
             ]);
         }
-        $updates = ['last_message_at' => now()];
+        $updates = $isNote ? [] : ['last_message_at' => now()];
         if ($request->user()->isStaff() && ! $isNote) {
             if ($conversation->first_response_at === null) {
                 $updates['first_response_at'] = now();
@@ -128,7 +149,7 @@ class SupportController extends ApiController
                 'Ticket #'.$conversation->id.' has a new reply. Open SupportDesk to read and respond.'
             ));
         }
-        broadcast(new MessageSent($conversation->id, $message->id))->toOthers();
+        broadcast(new MessageSent($conversation->id, $message->id, $isNote))->toOthers();
 
         return $this->ok($this->messageData($message->load(['sender', 'attachments'])), 'Message sent.', 201);
     }
@@ -141,6 +162,13 @@ class SupportController extends ApiController
             'priority' => ['nullable', Rule::enum(Priority::class)],
             'assigned_agent_id' => ['nullable', 'integer', 'exists:users,id'],
         ]);
+        // Explicit null status/priority means "no change"; assigned_agent_id null means unassign.
+        foreach (['status', 'priority'] as $field) {
+            if (array_key_exists($field, $data) && $data[$field] === null) {
+                unset($data[$field]);
+            }
+        }
+        abort_if($data === [], 422, 'Nothing to update.');
         if (! $request->user()->isStaff()) {
             // Customers may only close/reopen their own ticket.
             abort_unless(array_keys(array_filter($data, fn ($v) => $v !== null)) === ['status']
@@ -152,6 +180,8 @@ class SupportController extends ApiController
         }
         if (($data['status'] ?? null) === ConversationStatus::Resolved->value) {
             $data['resolved_at'] = now();
+        } elseif (in_array($data['status'] ?? null, [ConversationStatus::Open->value, ConversationStatus::Pending->value], true)) {
+            $data['resolved_at'] = null;
         }
         if (isset($data['priority'])) {
             $data['sla_due_at'] = $conversation->created_at->copy()
@@ -166,7 +196,12 @@ class SupportController extends ApiController
     public function claim(Request $request, Conversation $conversation): JsonResponse
     {
         abort_unless($request->user()->isStaff(), 403, 'Forbidden.');
-        $conversation->update(['assigned_agent_id' => $request->user()->id]);
+        DB::transaction(function () use ($request, $conversation): void {
+            $locked = Conversation::whereKey($conversation->id)->lockForUpdate()->firstOrFail();
+            abort_if($locked->assigned_agent_id !== null && $locked->assigned_agent_id !== $request->user()->id,
+                422, 'This conversation is already claimed by another agent.');
+            $locked->update(['assigned_agent_id' => $request->user()->id]);
+        });
         broadcast(new ConversationUpdated($conversation->id, 'claimed'))->toOthers();
 
         return $this->ok($this->conversationData($conversation->fresh(['customer', 'agent']), $request->user()), 'Conversation claimed.');
@@ -175,10 +210,11 @@ class SupportController extends ApiController
     public function markRead(Request $request, Conversation $conversation): JsonResponse
     {
         $this->authorizeView($request, $conversation);
-        $conversation->messages()
-            ->where('sender_id', '!=', $request->user()->id)
-            ->when(! $request->user()->isStaff(), fn ($q) => $q->where('is_internal_note', false))
-            ->whereNull('read_at')->update(['read_at' => now()]);
+        $conversation->messages()->whereNull('read_at')
+            ->when($request->user()->isStaff(),
+                fn ($q) => $q->whereHas('sender', fn ($s) => $s->where('role', UserRole::Customer->value)),
+                fn ($q) => $q->where('sender_id', '!=', $request->user()->id)->where('is_internal_note', false))
+            ->update(['read_at' => now()]);
         broadcast(new ConversationUpdated($conversation->id, 'read'))->toOthers();
 
         return $this->ok(['read' => true]);
@@ -187,11 +223,12 @@ class SupportController extends ApiController
     public function typing(Request $request, Conversation $conversation): JsonResponse
     {
         $this->authorizeView($request, $conversation);
+        $isNote = $request->user()->isStaff() && $request->boolean('is_internal_note');
         $key = 'typing:'.$conversation->id;
         $typing = Cache::get($key, []);
-        $typing[$request->user()->id] = ['name' => $request->user()->name, 'until' => now()->addSeconds(6)->timestamp];
+        $typing[$request->user()->id] = ['name' => $request->user()->name, 'note' => $isNote, 'until' => now()->addSeconds(6)->timestamp];
         Cache::put($key, $typing, now()->addSeconds(10));
-        broadcast(new UserTyping($conversation->id, $request->user()->id, $request->user()->name))->toOthers();
+        broadcast(new UserTyping($conversation->id, $request->user()->id, $request->user()->name, $isNote))->toOthers();
 
         return $this->ok(['typing' => true]);
     }
@@ -209,10 +246,10 @@ class SupportController extends ApiController
     public function agents(): JsonResponse
     {
         $agents = User::whereIn('role', [UserRole::Agent->value, UserRole::Admin->value])
+            ->withCount(['assignedConversations as open_count' => fn ($q) => $q
+                ->whereIn('status', [ConversationStatus::Open->value, ConversationStatus::Pending->value])])
             ->orderBy('name')->get()
-            ->map(fn ($u) => [...$this->userData($u),
-                'open_count' => $u->assignedConversations()
-                    ->whereIn('status', [ConversationStatus::Open->value, ConversationStatus::Pending->value])->count()]);
+            ->map(fn ($u) => [...$this->userData($u), 'open_count' => (int) $u->open_count]);
 
         return $this->ok($agents);
     }
@@ -248,7 +285,8 @@ class SupportController extends ApiController
             ->when(! $viewer->isStaff(), fn ($q) => $q->where('is_internal_note', false))
             ->get()->map(fn ($m) => $this->messageData($m))->values();
         $typing = collect(Cache::get('typing:'.$conversation->id, []))
-            ->filter(fn ($t, $id) => $t['until'] > now()->timestamp && (int) $id !== $viewer->id)
+            ->filter(fn ($t, $id) => $t['until'] > now()->timestamp && (int) $id !== $viewer->id
+                && ($viewer->isStaff() || empty($t['note'])))
             ->map(fn ($t) => $t['name'])->values();
 
         return [...$this->conversationData($conversation, $viewer), 'messages' => $messages, 'typing' => $typing];

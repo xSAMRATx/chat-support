@@ -1,7 +1,7 @@
 import { ReactNode, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
-import { Button } from './ui';
+import { Button, buttonClass } from './ui';
 export function Layout({ children }: { children: ReactNode }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -16,11 +16,11 @@ export function Layout({ children }: { children: ReactNode }) {
         <div className="mx-auto flex max-w-7xl items-center justify-between px-4 py-3">
           <Link to="/" className="text-lg font-extrabold">💬 SupportDesk</Link>
           <nav className="flex items-center gap-2">
-            {user && <Link to="/inbox"><Button variant="ghost">Inbox</Button></Link>}
+            {user && <Link to="/inbox" className={buttonClass('ghost')}>Inbox</Link>}
             <Button variant="ghost" onClick={() => setDark(!dark)} aria-label="Toggle theme">{dark ? '☀️' : '🌙'}</Button>
             {user
               ? <Button variant="secondary" onClick={async () => { await logout(); navigate('/'); }}>Logout ({user.name})</Button>
-              : <><Link to="/login"><Button variant="ghost">Login</Button></Link><Link to="/register"><Button>Register</Button></Link></>}
+              : <><Link to="/login" className={buttonClass('ghost')}>Login</Link><Link to="/register" className={buttonClass()}>Register</Link></>}
           </nav>
         </div>
       </header>
