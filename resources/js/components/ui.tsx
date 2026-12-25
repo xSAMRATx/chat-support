@@ -37,13 +37,6 @@ export function Card({ children, className='' }: { children:ReactNode; className
 export function EmptyState({ title, text }: { title:string; text?:string }) {
   return <Card className="p-10 text-center"><p className="text-lg font-bold">{title}</p>{text && <p className="mt-1 text-sm text-zinc-500">{text}</p>}</Card>;
 }
-export function Pagination({ page, lastPage, onPage }: { page:number; lastPage:number; onPage:(p:number)=>void }) {
-  if (lastPage<=1) return null;
-  return <div className="mt-8 flex items-center justify-center gap-2">
-    <Button variant="secondary" disabled={page<=1} onClick={()=>onPage(page-1)}>Prev</Button>
-    <span className="text-sm text-zinc-500">Page {page} of {lastPage}</span>
-    <Button variant="secondary" disabled={page>=lastPage} onClick={()=>onPage(page+1)}>Next</Button></div>;
-}
 export function Modal({ open, title, onClose, children }: { open:boolean; title:string; onClose:()=>void; children:ReactNode }) {
   useEffect(() => {
     if (!open) return;

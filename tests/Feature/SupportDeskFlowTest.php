@@ -67,7 +67,7 @@ class SupportDeskFlowTest extends TestCase
 
         Sanctum::actingAs($other);
         $this->getJson("/api/conversations/{$conversation->id}")->assertNotFound();
-        $this->getJson('/api/conversations')->assertOk()->assertJsonPath('data.total', 0);
+        $this->getJson('/api/conversations')->assertOk()->assertJsonPath('data.data', [])->assertJsonPath('data.next_cursor', null);
 
         Sanctum::actingAs($owner);
         $detail = $this->getJson("/api/conversations/{$conversation->id}")->assertOk();

@@ -10,4 +10,6 @@ return [
  'categories'=>['general','billing','technical','account','feature-request'],
  'attachment'=>['max_kb'=>5120,'mimes'=>['jpg','jpeg','png','gif','webp','pdf','txt']],
  'presence_online_seconds'=>120,
+ // Cursor page sizes (single source): inbox list and chat history.
+ 'pagination'=>['conversations_per_page'=>30,'messages_per_page'=>50,'max_per_page'=>100],
 ];

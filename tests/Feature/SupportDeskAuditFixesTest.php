@@ -156,7 +156,7 @@ class SupportDeskAuditFixesTest extends TestCase
         // LIKE wildcards in search are literal, not match-everything.
         Conversation::create(['customer_id' => $customer->id, 'subject' => '100% broken']);
         Conversation::create(['customer_id' => $customer->id, 'subject' => 'other ticket']);
-        $this->assertSame(1, $this->getJson('/api/conversations?q='.urlencode('%'))->json('data.total'));
+        $this->assertCount(1, $this->getJson('/api/conversations?q='.urlencode('%'))->json('data.data'));
     }
 
     public function test_logout_clears_presence(): void
