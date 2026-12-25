@@ -1,5 +1,6 @@
 <?php
 namespace App\Http\Controllers\Api;
+use App\Enums\UserRole;
 use App\Http\Controllers\Controller;
 use App\Models\Conversation;
 use App\Models\Message;
@@ -9,14 +10,19 @@ abstract class ApiController extends Controller {
  protected function ok(mixed $data, string $message = 'Success', int $status = 200): JsonResponse {
   return response()->json(['message'=>$message,'data'=>$data], $status);
  }
- protected function userData(User $user): array {
-  return ['id'=>$user->id,'name'=>$user->name,'email'=>$user->email,'role'=>$user->role->value,'is_online'=>$user->isOnline(),'last_seen_at'=>$user->last_seen_at];
+ // Email is private: only the account owner (auth responses) sees it, never the other side of a ticket.
+ protected function userData(User $user, bool $withEmail = false): array {
+  return ['id'=>$user->id,'name'=>$user->name,'email'=>$withEmail ? $user->email : null,'role'=>$user->role->value,'is_online'=>$user->isOnline(),'last_seen_at'=>$user->last_seen_at];
  }
  protected function conversationData(Conversation $c, ?User $viewer = null): array {
-  $unread = 0;
-  if ($viewer !== null) {
-   $unread = $c->messages()->where('sender_id','!=',$viewer->id)->whereNull('read_at')
-    ->when(! $viewer->isStaff(), fn ($q) => $q->where('is_internal_note', false))->count();
+  $unread = (int) ($c->getAttribute('unread_count') ?? 0);
+  if ($viewer !== null && $c->getAttribute('unread_count') === null) {
+   // Unread means "from the other side": staff count customer messages, customers count staff replies.
+   $unread = $c->messages()->whereNull('read_at')
+    ->when($viewer->isStaff(),
+        fn ($q) => $q->whereHas('sender', fn ($s) => $s->where('role', UserRole::Customer->value)),
+        fn ($q) => $q->where('sender_id','!=',$viewer->id)->where('is_internal_note', false))
+    ->count();
   }
   return [
    'id'=>$c->id,'subject'=>$c->subject,'category'=>$c->category,

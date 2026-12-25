@@ -6,7 +6,10 @@ api.interceptors.request.use((config) => {
   return config;
 });
 api.interceptors.response.use((r) => r, (error) => {
-  if (error.response?.status === 401) { localStorage.removeItem('supportdesk_token'); localStorage.removeItem('supportdesk_user'); }
+  if (error.response?.status === 401 && !String(error.config?.url ?? '').includes('/login')) {
+    localStorage.removeItem('supportdesk_token'); localStorage.removeItem('supportdesk_user');
+    if (window.location.pathname !== '/login') window.location.assign('/login');
+  }
   return Promise.reject(error);
 });
 export function apiError(error: unknown): string {

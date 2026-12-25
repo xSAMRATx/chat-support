@@ -1,14 +1,16 @@
 
-import { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes } from 'react';
+import { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes, useEffect } from 'react';
 
-export function Button({ variant='primary', className='', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?:'primary'|'secondary'|'danger'|'ghost' }) {
+export function buttonClass(variant:'primary'|'secondary'|'ghost'='primary', className=''): string {
   const styles = {
     primary:'bg-brand-600 text-white hover:bg-brand-700 disabled:opacity-50',
     secondary:'bg-white dark:bg-zinc-900 border border-zinc-300 dark:border-zinc-700 hover:border-brand-600 disabled:opacity-50',
-    danger:'bg-red-600 text-white hover:bg-red-700 disabled:opacity-50',
     ghost:'hover:bg-zinc-100 dark:hover:bg-zinc-800',
   }[variant];
-  return <button className={`inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition ${styles} ${className}`} {...props} />;
+  return `inline-flex items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold transition ${styles} ${className}`;
+}
+export function Button({ variant='primary', className='', ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { variant?:'primary'|'secondary'|'ghost' }) {
+  return <button className={buttonClass(variant, className)} {...props} />;
 }
 export function Input({ label, className='', ...props }: InputHTMLAttributes<HTMLInputElement> & { label?:string }) {
   return <label className="block">{label && <span className="mb-1 block text-sm font-medium">{label}</span>}
@@ -26,7 +28,7 @@ export function statusTone(status:string): 'green'|'amber'|'red'|'blue'|'zinc' {
   if (['resolved','open'].includes(status)) return 'green';
   if (['pending','high'].includes(status)) return 'amber';
   if (['urgent','closed'].includes(status)) return 'red';
-  if (['agent','admin','normal'].includes(status)) return 'blue';
+  if (status === 'normal') return 'blue';
   return 'zinc';
 }
 export function Card({ children, className='' }: { children:ReactNode; className?:string }) {
@@ -34,9 +36,6 @@ export function Card({ children, className='' }: { children:ReactNode; className
 }
 export function EmptyState({ title, text }: { title:string; text?:string }) {
   return <Card className="p-10 text-center"><p className="text-lg font-bold">{title}</p>{text && <p className="mt-1 text-sm text-zinc-500">{text}</p>}</Card>;
-}
-export function SkeletonGrid() {
-  return <div className="grid grid-cols-1 gap-4 md:grid-cols-3">{Array.from({length:6}).map((_,i)=><div key={i} className="h-32 animate-pulse rounded-2xl bg-zinc-200 dark:bg-zinc-800" />)}</div>;
 }
 export function Pagination({ page, lastPage, onPage }: { page:number; lastPage:number; onPage:(p:number)=>void }) {
   if (lastPage<=1) return null;
@@ -46,9 +45,15 @@ export function Pagination({ page, lastPage, onPage }: { page:number; lastPage:n
     <Button variant="secondary" disabled={page>=lastPage} onClick={()=>onPage(page+1)}>Next</Button></div>;
 }
 export function Modal({ open, title, onClose, children }: { open:boolean; title:string; onClose:()=>void; children:ReactNode }) {
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
   if (!open) return null;
   return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
-    <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-6 dark:bg-zinc-900" onClick={(e)=>e.stopPropagation()}>
+    <div role="dialog" aria-modal="true" aria-label={title} className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white p-6 dark:bg-zinc-900" onClick={(e)=>e.stopPropagation()}>
       <div className="mb-4 flex items-center justify-between"><h2 className="text-lg font-bold">{title}</h2>
       <button onClick={onClose} className="rounded-lg px-2 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800" aria-label="Close">✕</button></div>
       {children}</div></div>;

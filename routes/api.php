@@ -5,22 +5,23 @@ use App\Http\Controllers\Api\SupportController;
 use Illuminate\Support\Facades\Route;
 
 // Auth
-Route::post('/register', [AuthController::class, 'register']);
-Route::post('/login', [AuthController::class, 'login']);
+Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:register');
+Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:login');
 
 Route::middleware('auth:sanctum')->group(function () {
     Route::get('/me', [AuthController::class, 'me']);
+    Route::get('/meta', [SupportController::class, 'meta']);
     Route::post('/heartbeat', [AuthController::class, 'heartbeat']);
     Route::post('/logout', [AuthController::class, 'logout']);
 
     // Conversations / tickets
     Route::get('/conversations', [SupportController::class, 'index']);
-    Route::post('/conversations', [SupportController::class, 'store']);
+    Route::post('/conversations', [SupportController::class, 'store'])->middleware('throttle:tickets');
     Route::get('/conversations/{conversation}', [SupportController::class, 'show']);
     Route::patch('/conversations/{conversation}', [SupportController::class, 'update']);
-    Route::post('/conversations/{conversation}/messages', [SupportController::class, 'sendMessage']);
+    Route::post('/conversations/{conversation}/messages', [SupportController::class, 'sendMessage'])->middleware('throttle:messages');
     Route::post('/conversations/{conversation}/read', [SupportController::class, 'markRead']);
-    Route::post('/conversations/{conversation}/typing', [SupportController::class, 'typing']);
+    Route::post('/conversations/{conversation}/typing', [SupportController::class, 'typing'])->middleware('throttle:typing');
     Route::get('/attachments/{attachment}/download', [SupportController::class, 'downloadAttachment']);
 
     // Staff only

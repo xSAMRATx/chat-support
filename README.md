@@ -12,13 +12,13 @@ claim and reply in real time, admins watch SLA and workload stats.
 
 ## Features
 
-- Auth: customer self-register; agent/admin accounts seeded or created by an admin
-- Tickets/conversations: subject, category, priority, status (open/pending/resolved/closed), search + filter
-- Real-time: message / typing / read / status broadcasts over Reverb; polling fallback when Reverb is off
+- Auth: customer self-register; agent/admin accounts seeded or created by an admin; login/register/message rate limits
+- Tickets/conversations: subject, category, priority, status (open/pending/resolved/closed), search + filter + pagination; UI options come from `GET /api/meta` (config/enums are the single source)
+- Real-time: message / typing / read / status broadcasts over Reverb (private channel per conversation, staff-only channel for internal notes, staff inbox channel for new tickets; channel auth accepts the Sanctum token); polling fallback when Reverb is off, slower while Reverb is connected
 - Typing indicator, agent presence (heartbeat), read receipts (Sent ✓ / Read ✓✓)
 - Safe attachments: private disk, type + 5MB validation, authorized download only
 - Internal notes (staff-only, never shown to customers), canned replies with one-click insert
-- Claim/assign, SLA deadlines from `config/support.php` (single source), breach flags
+- Claim (cannot steal another agent's ticket) / assign / unassign, SLA deadlines from `config/support.php` (single source), breach flags
 - Admin stats: status/priority counts, unassigned, SLA breached, avg first response, agents online
 - Queued email on new ticket and on agent reply
 
