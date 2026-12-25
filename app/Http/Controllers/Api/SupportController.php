@@ -14,6 +14,7 @@ use App\Models\Message;
 use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Pagination\Cursor;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
@@ -40,7 +41,10 @@ class SupportController extends ApiController
             'status' => ['nullable', Rule::enum(ConversationStatus::class)],
             'priority' => ['nullable', Rule::enum(Priority::class)],
             'q' => ['nullable', 'string', 'max:100'],
+            'cursor' => ['nullable', 'string', 'max:500'],
+            'per_page' => ['nullable', 'integer', 'min:1'],
         ]);
+        $cursor = $this->validCursor($request->input('cursor'));
         $user = $request->user();
         $query = Conversation::with(['customer', 'agent'])
             ->withCount(['messages as unread_count' => fn ($q) => $q->whereNull('read_at')
@@ -54,11 +58,13 @@ class SupportController extends ApiController
             ->when($request->boolean('unassigned') && $user->isStaff(), fn ($q) => $q->whereNull('assigned_agent_id'))
             ->when($request->filled('q'), fn ($q) => $q->whereRaw("subject like ? escape '!'", ['%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $request->string('q')).'%']))
             ->orderByDesc('last_message_at')->orderByDesc('id');
-        $page = $query->paginate(min(max((int) $request->input('per_page', 30), 1), 100));
+        // Cursor (not offset): last_message_at changes as replies arrive, so
+        // offset pages would duplicate/skip rows while paging the inbox.
+        $page = $query->cursorPaginate($this->perPage($request, 'conversations_per_page'), ['*'], 'cursor', $cursor);
 
         return $this->ok([
             'data' => collect($page->items())->map(fn ($c) => $this->conversationData($c, $user))->values(),
-            'current_page' => $page->currentPage(), 'last_page' => $page->lastPage(), 'total' => $page->total(),
+            'next_cursor' => $page->nextCursor()?->encode(),
         ]);
     }
 
@@ -71,16 +77,20 @@ class SupportController extends ApiController
             'priority' => ['nullable', Rule::enum(Priority::class)],
         ]);
         $priority = Priority::from($data['priority'] ?? Priority::Normal->value);
-        $conversation = Conversation::create([
-            'customer_id' => $request->user()->id,
-            'subject' => $data['subject'],
-            'category' => $data['category'] ?? config('support.categories.0'),
-            'priority' => $priority,
-            'status' => ConversationStatus::Open,
-            'sla_due_at' => now()->addHours($priority->slaHours()['resolution']),
-            'last_message_at' => now(),
-        ]);
-        $message = $conversation->messages()->create(['sender_id' => $request->user()->id, 'body' => $data['message']]);
+        $conversation = DB::transaction(function () use ($request, $data, $priority) {
+            $conversation = Conversation::create([
+                'customer_id' => $request->user()->id,
+                'subject' => $data['subject'],
+                'category' => $data['category'] ?? config('support.categories.0'),
+                'priority' => $priority,
+                'status' => ConversationStatus::Open,
+                'sla_due_at' => now()->addHours($priority->slaHours()['resolution']),
+                'last_message_at' => now(),
+            ]);
+            $conversation->messages()->create(['sender_id' => $request->user()->id, 'body' => $data['message']]);
+
+            return $conversation;
+        });
         Mail::to($request->user()->email)->queue(new SupportMail(
             'Ticket received: '.$conversation->subject,
             'We received your ticket',
@@ -98,6 +108,23 @@ class SupportController extends ApiController
         return $this->ok($this->detail($conversation->load(['customer', 'agent']), $request->user()));
     }
 
+    // Older chat history, newest page first internally, returned oldest-first
+    // for display. Detail embeds the latest page; this walks backwards.
+    public function messages(Request $request, Conversation $conversation): JsonResponse
+    {
+        $this->authorizeView($request, $conversation);
+        $request->validate([
+            'cursor' => ['nullable', 'string', 'max:500'],
+            'per_page' => ['nullable', 'integer', 'min:1'],
+        ]);
+
+        return $this->ok($this->messagePage(
+            $conversation, $request->user(),
+            $this->perPage($request, 'messages_per_page'),
+            $this->validCursor($request->input('cursor')),
+        ));
+    }
+
     public function sendMessage(Request $request, Conversation $conversation): JsonResponse
     {
         $this->authorizeView($request, $conversation);
@@ -109,38 +136,55 @@ class SupportController extends ApiController
         ]);
         $isNote = $request->boolean('is_internal_note');
         abort_if($isNote && ! $request->user()->isStaff(), 403, 'Only staff can add internal notes.');
-        abort_if($conversation->status === ConversationStatus::Closed, 422, 'This conversation is closed.');
+        // Lock the conversation row: closed-check, first-response and
+        // auto-assign are check-then-write, so two simultaneous replies (or a
+        // close racing a reply) must not both act on stale state.
+        $storedPath = null;
+        try {
+            [$message, $conversation] = DB::transaction(function () use ($request, $conversation, $data, $isNote, &$storedPath) {
+                $locked = Conversation::whereKey($conversation->id)->lockForUpdate()->firstOrFail();
+                abort_if($locked->status === ConversationStatus::Closed, 422, 'This conversation is closed.');
 
-        $message = $conversation->messages()->create([
-            'sender_id' => $request->user()->id,
-            'body' => $data['body'] ?? null,
-            'is_internal_note' => $isNote,
-        ]);
-        if ($request->hasFile('attachment')) {
-            $file = $request->file('attachment');
-            $path = $file->store('attachments/'.$conversation->id, 'local');
-            $message->attachments()->create([
-                'path' => $path, 'original_name' => $file->getClientOriginalName(),
-                'mime_type' => $file->getMimeType(), 'size' => $file->getSize(),
-            ]);
-        }
-        $updates = $isNote ? [] : ['last_message_at' => now()];
-        if ($request->user()->isStaff() && ! $isNote) {
-            if ($conversation->first_response_at === null) {
-                $updates['first_response_at'] = now();
+                $message = $locked->messages()->create([
+                    'sender_id' => $request->user()->id,
+                    'body' => $data['body'] ?? null,
+                    'is_internal_note' => $isNote,
+                ]);
+                if ($request->hasFile('attachment')) {
+                    $file = $request->file('attachment');
+                    $storedPath = $file->store('attachments/'.$locked->id, 'local');
+                    $message->attachments()->create([
+                        'path' => $storedPath, 'original_name' => $file->getClientOriginalName(),
+                        'mime_type' => $file->getMimeType(), 'size' => $file->getSize(),
+                    ]);
+                }
+                $updates = $isNote ? [] : ['last_message_at' => now()];
+                if ($request->user()->isStaff() && ! $isNote) {
+                    if ($locked->first_response_at === null) {
+                        $updates['first_response_at'] = now();
+                    }
+                    if ($locked->status === ConversationStatus::Open) {
+                        $updates['status'] = ConversationStatus::Pending;
+                    }
+                    if ($locked->assigned_agent_id === null) {
+                        $updates['assigned_agent_id'] = $request->user()->id;
+                    }
+                }
+                if (! $request->user()->isStaff() && in_array($locked->status, [ConversationStatus::Pending, ConversationStatus::Resolved], true)) {
+                    $updates['status'] = ConversationStatus::Open;
+                    $updates['resolved_at'] = null;
+                }
+                $locked->update($updates);
+
+                return [$message, $locked->load('customer')];
+            });
+        } catch (\Throwable $e) {
+            // Rolled back: the uploaded file must not orphan on disk.
+            if ($storedPath !== null) {
+                Storage::disk('local')->delete($storedPath);
             }
-            if ($conversation->status === ConversationStatus::Open) {
-                $updates['status'] = ConversationStatus::Pending;
-            }
-            if ($conversation->assigned_agent_id === null) {
-                $updates['assigned_agent_id'] = $request->user()->id;
-            }
+            throw $e;
         }
-        if (! $request->user()->isStaff() && in_array($conversation->status, [ConversationStatus::Pending, ConversationStatus::Resolved], true)) {
-            $updates['status'] = ConversationStatus::Open;
-            $updates['resolved_at'] = null;
-        }
-        $conversation->update($updates);
 
         if ($request->user()->isStaff() && ! $isNote && $conversation->customer) {
             Mail::to($conversation->customer->email)->queue(new SupportMail(
@@ -171,8 +215,10 @@ class SupportController extends ApiController
         abort_if($data === [], 422, 'Nothing to update.');
         if (! $request->user()->isStaff()) {
             // Customers may only close/reopen their own ticket.
-            abort_unless(array_keys(array_filter($data, fn ($v) => $v !== null)) === ['status']
-                && in_array($data['status'] ?? null, ['closed', 'open'], true), 403, 'Forbidden.');
+            // Exactly one field: status. Filtering nulls first would let a
+            // customer smuggle assigned_agent_id=null (unassign) alongside it.
+            abort_unless(array_keys($data) === ['status']
+                && in_array($data['status'], [ConversationStatus::Closed->value, ConversationStatus::Open->value], true), 403, 'Forbidden.');
         }
         if (isset($data['assigned_agent_id'])) {
             $agent = User::findOrFail($data['assigned_agent_id']);
@@ -281,14 +327,49 @@ class SupportController extends ApiController
 
     private function detail(Conversation $conversation, User $viewer): array
     {
-        $messages = $conversation->messages()->with(['sender', 'attachments'])
-            ->when(! $viewer->isStaff(), fn ($q) => $q->where('is_internal_note', false))
-            ->get()->map(fn ($m) => $this->messageData($m))->values();
+        // Latest page only: a long ticket must not load its whole history on
+        // every poll. Older pages come from GET .../messages?cursor=...
+        $page = $this->messagePage($conversation, $viewer, (int) config('support.pagination.messages_per_page'));
         $typing = collect(Cache::get('typing:'.$conversation->id, []))
             ->filter(fn ($t, $id) => $t['until'] > now()->timestamp && (int) $id !== $viewer->id
                 && ($viewer->isStaff() || empty($t['note'])))
             ->map(fn ($t) => $t['name'])->values();
 
-        return [...$this->conversationData($conversation, $viewer), 'messages' => $messages, 'typing' => $typing];
+        return [...$this->conversationData($conversation, $viewer),
+            'messages' => $page['data'], 'messages_next_cursor' => $page['next_cursor'], 'typing' => $typing];
+    }
+
+    /** @return array{data: \Illuminate\Support\Collection, next_cursor: ?string} */
+    private function messagePage(Conversation $conversation, User $viewer, int $perPage, ?Cursor $cursor = null): array
+    {
+        $page = $conversation->messages()->with(['sender', 'attachments'])
+            ->when(! $viewer->isStaff(), fn ($q) => $q->where('is_internal_note', false))
+            ->reorder('id', 'desc')
+            ->cursorPaginate($perPage, ['*'], 'cursor', $cursor);
+
+        return [
+            'data' => collect($page->items())->reverse()
+                ->map(fn ($m) => $this->messageData($m))->values(),
+            'next_cursor' => $page->nextCursor()?->encode(),
+        ];
+    }
+
+    private function perPage(Request $request, string $key): int
+    {
+        $default = (int) config('support.pagination.'.$key);
+        $max = (int) config('support.pagination.max_per_page');
+
+        return min(max((int) $request->input('per_page', $default), 1), $max);
+    }
+
+    private function validCursor(mixed $cursor): ?Cursor
+    {
+        if ($cursor === null || $cursor === '') {
+            return null;
+        }
+        $decoded = is_string($cursor) ? Cursor::fromEncoded($cursor) : null;
+        abort_if($decoded === null, 422, 'Invalid cursor.');
+
+        return $decoded;
     }
 }

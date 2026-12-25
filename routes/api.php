@@ -18,6 +18,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/conversations', [SupportController::class, 'index']);
     Route::post('/conversations', [SupportController::class, 'store'])->middleware('throttle:tickets');
     Route::get('/conversations/{conversation}', [SupportController::class, 'show']);
+    Route::get('/conversations/{conversation}/messages', [SupportController::class, 'messages']);
     Route::patch('/conversations/{conversation}', [SupportController::class, 'update']);
     Route::post('/conversations/{conversation}/messages', [SupportController::class, 'sendMessage'])->middleware('throttle:messages');
     Route::post('/conversations/{conversation}/read', [SupportController::class, 'markRead']);

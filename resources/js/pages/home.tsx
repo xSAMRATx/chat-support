@@ -1,12 +1,12 @@
 import { FormEvent, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, apiError, downloadFile } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { getEcho } from '../lib/echo';
 import { dateTime } from '../lib/format';
-import { Agent, CannedReply, Conversation, Meta, Paginated, Stats } from '../lib/types';
-import { Badge, Button, Card, EmptyState, Input, Modal, Pagination, Select, StatCard, Textarea, buttonClass, statusTone } from '../components/ui';
+import { Agent, CannedReply, Conversation, CursorPage, Message, Meta, Stats } from '../lib/types';
+import { Badge, Button, Card, EmptyState, Input, Modal, Select, StatCard, Textarea, buttonClass, statusTone } from '../components/ui';
 
 
 export function Landing() {
@@ -82,7 +82,6 @@ export function InboxPage() {
   const [showNew, setShowNew] = useState(false);
   const [showStats, setShowStats] = useState(false);
   const [error, setError] = useState('');
-  const [page, setPage] = useState(1);
   const [echoReady] = useState(() => getEcho() !== null);
   const meta = useQuery({ queryKey: ['meta'], queryFn: async () => (await api.get('/meta')).data.data as Meta, staleTime: Infinity });
 
@@ -94,11 +93,17 @@ export function InboxPage() {
     return () => clearInterval(id);
   }, []);
 
-  const list = useQuery({
-    queryKey: ['conversations', status, search, page],
-    queryFn: async () => (await api.get('/conversations', { params: { status: status || undefined, q: search || undefined, page } })).data.data as Paginated<Conversation>,
+  // Cursor pages: reply bumps reorder the inbox, offset pages would repeat rows.
+  const list = useInfiniteQuery({
+    queryKey: ['conversations', status, search],
+    initialPageParam: null as string | null,
+    queryFn: async ({ pageParam }) => (await api.get('/conversations', {
+      params: { status: status || undefined, q: search || undefined, cursor: pageParam ?? undefined },
+    })).data.data as CursorPage<Conversation>,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
     refetchInterval: echoReady ? 15000 : 5000, // Reverb pushes instantly; polling is only the fallback
   });
+  const conversations = [...new Map((list.data?.pages ?? []).flatMap((p) => p.data).map((c) => [c.id, c])).values()];
   const detail = useQuery({
     queryKey: ['conversation', selectedId],
     enabled: selectedId !== null,
@@ -168,16 +173,16 @@ export function InboxPage() {
       <div className="mt-5 grid gap-4 lg:grid-cols-[380px_1fr]">
         <Card className="p-3">
           <div className="flex gap-2">
-            <Input placeholder="Search subject…" aria-label="Search subject" value={search} onChange={(e) => { setSearch(e.target.value); setPage(1); }} />
-            <Select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }} aria-label="Status filter">
+            <Input placeholder="Search subject…" aria-label="Search subject" value={search} onChange={(e) => setSearch(e.target.value)} />
+            <Select value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status filter">
               <option value="">All</option>
               {(meta.data?.statuses ?? []).map((s) => <option key={s} value={s} className="capitalize">{s}</option>)}
             </Select>
           </div>
           <div className="mt-3 space-y-2">
             {list.isLoading && <p className="p-4 text-sm text-zinc-500">Loading…</p>}
-            {list.data?.data.length === 0 && <EmptyState title="No conversations" text="Create a new ticket to start chatting." />}
-            {list.data?.data.map((c) => (
+            {conversations.length === 0 && !list.isLoading && <EmptyState title="No conversations" text="Create a new ticket to start chatting." />}
+            {conversations.map((c) => (
               <button key={c.id} onClick={() => setSelectedId(c.id)}
                 className={`w-full rounded-2xl border p-3 text-left transition hover:border-brand-600 ${selectedId === c.id ? 'border-brand-600 bg-brand-50 dark:bg-brand-700/10' : 'border-zinc-200 dark:border-zinc-800'}`}>
                 <div className="flex items-start justify-between gap-2">
@@ -196,7 +201,11 @@ export function InboxPage() {
               </button>
             ))}
           </div>
-          <Pagination page={list.data?.current_page ?? page} lastPage={list.data?.last_page ?? 1} onPage={setPage} />
+          {list.hasNextPage && (
+            <Button variant="secondary" className="mt-3 w-full" disabled={list.isFetchingNextPage}
+              onClick={() => list.fetchNextPage()}>
+              {list.isFetchingNextPage ? 'Loading…' : 'Load older conversations'}
+            </Button>)}
         </Card>
         {selectedId === null || !detail.data
           ? <EmptyState title="Select a conversation" text="Pick a ticket from the list, or create a new one." />
@@ -244,10 +253,24 @@ function ChatPane({ conversation, staff, meta, onAct }: { conversation: Conversa
   const [showCanned, setShowCanned] = useState(false);
   const [sending, setSending] = useState(false);
   const agents = useQuery({ queryKey: ['agents'], enabled: staff, queryFn: async () => (await api.get('/agents')).data.data as Agent[] });
+  const [older, setOlder] = useState<Message[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(conversation.messages_next_cursor ?? null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const messages = [...new Map([...older, ...(conversation.messages ?? [])].map((m) => [m.id, m])).values()]
+    .sort((a, b) => a.id - b.id);
+  const loadOlder = async () => {
+    if (!olderCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const page = (await api.get(`/conversations/${conversation.id}/messages`, { params: { cursor: olderCursor } })).data.data as CursorPage<Message>;
+      setOlder((prev) => [...page.data, ...prev]);
+      setOlderCursor(page.next_cursor);
+    } catch { /* keep cursor: user can retry */ } finally { setLoadingOlder(false); }
+  };
   const bottomRef = useRef<HTMLDivElement>(null);
   const typingSent = useRef(0);
 
-  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [conversation.messages?.length]);
+  useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages[messages.length - 1]?.id]);
 
   const send = async (e: FormEvent) => {
     e.preventDefault();
@@ -311,7 +334,13 @@ function ChatPane({ conversation, staff, meta, onAct }: { conversation: Conversa
         </div>
       </div>
       <div className="flex-1 space-y-3 overflow-y-auto p-4">
-        {conversation.messages?.map((m) => {
+        {olderCursor && (
+          <div className="text-center">
+            <Button variant="secondary" disabled={loadingOlder} onClick={loadOlder}>
+              {loadingOlder ? 'Loading…' : 'Load older messages'}
+            </Button>
+          </div>)}
+        {messages.map((m) => {
           const mine = m.sender?.id === user?.id;
           return (
             <div key={m.id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
